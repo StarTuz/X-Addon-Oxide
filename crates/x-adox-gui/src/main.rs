@@ -22,7 +22,7 @@ use iced::mouse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use x_adox_bitnet::BitNetModel;
-use x_adox_core::archive::{ArchiveEntry, UnifiedArchiveReader};
+use x_adox_core::archive::{build_archive_nodes, ArchiveEntry, ArchiveNode, UnifiedArchiveReader};
 use x_adox_core::discovery::{AddonScript, AddonType, DiscoveredAddon, DiscoveryManager};
 use x_adox_core::management::{AddonType as ManagementAddonType, ArchiveType, ModManager};
 use x_adox_core::profiles::{Profile, ProfileCollection, ProfileManager};
@@ -185,7 +185,44 @@ pub struct ArchivePreviewState {
     pub use_subfolder: bool,
     pub is_extracting: bool,
     pub progress: f32,
+    /// Pre-sorted tree rows, built once. Never rebuild these in `view()` —
+    /// large scenery archives run to 70k+ entries and re-sorting or
+    /// re-constructing every row per frame locks up the UI.
+    pub nodes: Vec<ArchiveNode>,
+    pub expanded_dirs: std::collections::HashSet<String>,
+    /// Indices into `nodes` whose ancestors are all expanded; only these are
+    /// turned into widgets. Recomputed on expand/collapse, not per frame.
+    pub visible: Vec<usize>,
 }
+
+impl ArchivePreviewState {
+    fn recompute_visible(&mut self) {
+        let expanded = &self.expanded_dirs;
+        self.visible = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| {
+                if node.depth == 0 {
+                    return Some(i);
+                }
+                let comps: Vec<&str> = node.path.split('/').collect();
+                let mut acc = String::new();
+                for c in &comps[..comps.len().saturating_sub(1)] {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(c);
+                    if !expanded.contains(&acc) {
+                        return None;
+                    }
+                }
+                Some(i)
+            })
+            .collect();
+    }
+}
+
 
 #[derive(Debug, Clone)]
 enum Message {
@@ -261,9 +298,12 @@ enum Message {
     FileDropped(PathBuf),
     ArchiveMetadataLoaded(Result<(PathBuf, Vec<ArchiveEntry>), String>, Option<PathBuf>),
     ToggleArchiveEntry(String),
+    ToggleArchiveDirExpanded(String),
     ToggleFlatten,
     ToggleUseSubfolder,
     ConfirmArchiveInstall,
+    CancelArchivePreview,
+    DismissInstallResult,
     DeleteAddon(Tab),
     DeleteAddonDirect(PathBuf, Tab),
     ConfirmDelete(Tab, bool),
@@ -848,6 +888,8 @@ struct App {
     // i18n
     current_language: String,
     archive_preview: Option<ArchivePreviewState>,
+    archive_loading: Option<PathBuf>,
+    install_result_modal: Option<Result<String, String>>,
 }
 
 impl App {
@@ -1085,6 +1127,8 @@ impl App {
             active_modal: None,
             current_language: "en".to_string(),
             archive_preview: None,
+            archive_loading: None,
+            install_result_modal: None,
         };
 
         if let Some(pm) = &app.profile_manager {
@@ -1564,6 +1608,9 @@ impl App {
             }
             Message::InstallProgress(p) => {
                 self.install_progress = Some(p);
+                if let Some(ref mut preview) = self.archive_preview {
+                    preview.progress = p / 100.0;
+                }
                 Task::none()
             }
             Message::SwitchTab(tab) => {
@@ -3927,11 +3974,16 @@ impl App {
                     }
 
                     self.status = format!("Opening archive: {:?}...", zip_path.file_name().unwrap_or_default());
+                    self.archive_loading = Some(zip_path.clone());
                     Task::perform(
                         async move {
-                            UnifiedArchiveReader::list_contents(&zip_path)
-                                .map(|entries| (zip_path, entries))
-                                .map_err(|e| e.to_string())
+                            tokio::task::spawn_blocking(move || {
+                                UnifiedArchiveReader::list_contents(&zip_path)
+                                    .map(|entries| (zip_path, entries))
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
                         },
                         move |res| Message::ArchiveMetadataLoaded(res, None),
                     )
@@ -3943,12 +3995,17 @@ impl App {
             Message::InstallAircraftDestPicked(zip_path, dest_opt) => {
                 if let Some(dest_path) = dest_opt {
                     self.status = format!("Opening archive (Dest: {})...", dest_path.display());
+                    self.archive_loading = Some(zip_path.clone());
                     let dp = dest_path.clone();
                     Task::perform(
                         async move {
-                            UnifiedArchiveReader::list_contents(&zip_path)
-                                .map(|entries| (zip_path, entries))
-                                .map_err(|e| e.to_string())
+                            tokio::task::spawn_blocking(move || {
+                                UnifiedArchiveReader::list_contents(&zip_path)
+                                    .map(|entries| (zip_path, entries))
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
                         },
                         move |res| Message::ArchiveMetadataLoaded(res, Some(dp.clone())),
                     )
@@ -3959,30 +4016,43 @@ impl App {
             }
             Message::InstallComplete(result) => {
                 self.install_progress = None;
-                if let Some(ref mut preview) = self.archive_preview {
-                    preview.is_extracting = false;
-                }
-                match result {
+                self.archive_preview = None;
+                match &result {
                     Ok(name) => {
                         self.status = format!("Installed: {}", name);
-                        self.archive_preview = None; // Close preview on success
+                        self.install_result_modal = Some(result);
                         return Task::done(Message::Refresh);
                     }
                     Err(e) => {
                         self.status = format!("Install error: {}", e);
+                        self.install_result_modal = Some(result);
                     }
                 }
+                Task::none()
+            }
+            Message::DismissInstallResult => {
+                self.install_result_modal = None;
+                Task::none()
+            }
+            Message::CancelArchivePreview => {
+                self.archive_preview = None;
+                self.status = "Install cancelled".to_string();
                 Task::none()
             }
             Message::FileDropped(path) => {
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
                 if ext == "zip" || ext == "7z" || ext == "rar" {
                     self.status = format!("Opening archive: {:?}...", path.file_name().unwrap_or_default());
+                    self.archive_loading = Some(path.clone());
                     Task::perform(
                         async move {
-                            UnifiedArchiveReader::list_contents(&path)
-                                .map(|entries| (path, entries))
-                                .map_err(|e| e.to_string())
+                            tokio::task::spawn_blocking(move || {
+                                UnifiedArchiveReader::list_contents(&path)
+                                    .map(|entries| (path, entries))
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
                         },
                         |res| Message::ArchiveMetadataLoaded(res, None),
                     )
@@ -3992,11 +4062,28 @@ impl App {
                 }
             }
             Message::ArchiveMetadataLoaded(result, dest_override) => {
+                self.archive_loading = None;
                 match result {
                     Ok((path, entries)) => {
                         let mut selection = std::collections::HashMap::new();
                         for entry in &entries {
                             selection.insert(entry.path.clone(), entry.recommended);
+                        }
+                        // A directory starts checked if anything beneath it is recommended.
+                        for entry in &entries {
+                            if !entry.recommended {
+                                continue;
+                            }
+                            let p = entry.path.trim_end_matches('/');
+                            let comps: Vec<&str> = p.split('/').collect();
+                            let mut acc = String::new();
+                            for c in &comps[..comps.len().saturating_sub(1)] {
+                                if !acc.is_empty() {
+                                    acc.push('/');
+                                }
+                                acc.push_str(c);
+                                selection.insert(acc.clone(), true);
+                            }
                         }
                         let filenames: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
                         let archive_type = ModManager::detect_archive_type(&filenames);
@@ -4019,7 +4106,9 @@ impl App {
                         let flatten = has_single_root && (archive_type == ArchiveType::LuaScripts || archive_type == ArchiveType::PythonScripts);
                         let use_subfolder = !has_single_root;
 
-                        self.archive_preview = Some(ArchivePreviewState {
+                        let nodes = build_archive_nodes(&entries);
+                        let entry_count = entries.len();
+                        let mut preview = ArchivePreviewState {
                             archive_path: path.clone(),
                             entries,
                             selection,
@@ -4029,11 +4118,21 @@ impl App {
                             use_subfolder,
                             is_extracting: false,
                             progress: 0.0,
-                        });
-                        self.status = format!("Archive preview ready: {:?}", path.file_name().unwrap_or_default());
+                            nodes,
+                            expanded_dirs: std::collections::HashSet::new(),
+                            visible: Vec::new(),
+                        };
+                        preview.recompute_visible();
+                        self.archive_preview = Some(preview);
+                        self.status = format!(
+                            "Archive preview ready: {:?} ({} entries)",
+                            path.file_name().unwrap_or_default(),
+                            entry_count
+                        );
                     }
                     Err(e) => {
                         self.status = format!("Failed to read archive: {}", e);
+                        self.install_result_modal = Some(Err(format!("Failed to read archive: {}", e)));
                     }
                 }
                 Task::none()
@@ -4058,23 +4157,43 @@ impl App {
             }
             Message::ToggleArchiveEntry(path) => {
                 if let Some(ref mut preview) = self.archive_preview {
-                    let new_status = if let Some(included) = preview.selection.get_mut(&path) {
-                        *included = !*included;
-                        *included
-                    } else {
-                        return Task::none();
-                    };
+                    let new_status = !preview.selection.get(&path).copied().unwrap_or(false);
+                    preview.selection.insert(path.clone(), new_status);
 
-                    // If it's a directory, toggle all children recursively
-                    let is_dir = preview.entries.iter().any(|e| e.path == path && e.is_dir);
+                    // If it's a directory, toggle everything beneath it. Nodes are
+                    // consulted too so synthetic directories propagate correctly.
+                    let is_dir = preview
+                        .nodes
+                        .iter()
+                        .any(|n| n.path == path && n.is_dir);
                     if is_dir {
-                        let prefix = if path.ends_with('/') { path.clone() } else { format!("{}/", path) };
-                        for entry in &preview.entries {
-                            if entry.path.starts_with(&prefix) {
-                                preview.selection.insert(entry.path.clone(), new_status);
-                            }
+                        let prefix = format!("{}/", path.trim_end_matches('/'));
+                        let mut to_set: Vec<String> = preview
+                            .entries
+                            .iter()
+                            .filter(|e| e.path.starts_with(&prefix))
+                            .map(|e| e.path.clone())
+                            .collect();
+                        to_set.extend(
+                            preview
+                                .nodes
+                                .iter()
+                                .filter(|n| n.path.starts_with(&prefix))
+                                .map(|n| n.path.clone()),
+                        );
+                        for p in to_set {
+                            preview.selection.insert(p, new_status);
                         }
                     }
+                }
+                Task::none()
+            }
+            Message::ToggleArchiveDirExpanded(path) => {
+                if let Some(ref mut preview) = self.archive_preview {
+                    if !preview.expanded_dirs.remove(&path) {
+                        preview.expanded_dirs.insert(path);
+                    }
+                    preview.recompute_visible();
                 }
                 Task::none()
             }
@@ -5403,7 +5522,10 @@ impl App {
             Message::Tick(_now) => {
                 let mut tasks = Vec::new();
 
-                if self.loading_state.is_loading {
+                if self.loading_state.is_loading
+                    || self.archive_loading.is_some()
+                    || self.archive_preview.as_ref().is_some_and(|p| p.is_extracting)
+                {
                     self.animation_time += 0.05;
                     if self.animation_time > 1000.0 {
                         self.animation_time = 0.0;
@@ -5583,6 +5705,8 @@ impl App {
             || self.active_resize_edge.is_some()
             || self.active_context_resize_edge.is_some()
             || self.tile_manager.has_pending()
+            || self.archive_loading.is_some()
+            || self.archive_preview.as_ref().is_some_and(|p| p.is_extracting)
         {
             time::every(std::time::Duration::from_millis(16)).map(Message::Tick)
         } else {
@@ -5724,6 +5848,20 @@ impl App {
                 final_view = final_view.push(modal_content);
             }
 
+            if let Some(archive_path) = &self.archive_loading {
+                let loading_modal = container(self.view_archive_loading(archive_path))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.9))),
+                        ..Default::default()
+                    });
+
+                final_view = final_view.push(loading_modal);
+            }
+
             if let Some(preview) = &self.archive_preview {
                 let preview_modal = container(self.view_archive_preview(preview))
                     .width(Length::Fill)
@@ -5736,6 +5874,20 @@ impl App {
                     });
 
                 final_view = final_view.push(preview_modal);
+            }
+
+            if let Some(result) = &self.install_result_modal {
+                let result_modal = container(self.view_install_result(result))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.9))),
+                        ..Default::default()
+                    });
+
+                final_view = final_view.push(result_modal);
             }
 
             final_view.into()
@@ -5972,6 +6124,64 @@ impl App {
         .into()
     }
 
+    fn view_archive_loading(&self, archive_path: &PathBuf) -> Element<'_, Message> {
+        let pulse = (self.animation_time * 3.0).sin() * 0.3 + 0.7;
+
+        let title = text("Reading Archive")
+            .size(22)
+            .color(style::palette::TEXT_PRIMARY);
+
+        let filename = text(archive_path.file_name().unwrap_or_default().to_string_lossy().to_string())
+            .size(14)
+            .color(Color { a: pulse, ..style::palette::ACCENT_BLUE });
+
+        let hint = text("Large archives can take a while to index, especially solid-compressed .7z files.")
+            .size(12)
+            .color(style::palette::TEXT_SECONDARY);
+
+        container(
+            column![title, filename, hint]
+                .spacing(10)
+                .align_x(iced::Alignment::Center)
+                .padding(30)
+                .width(Length::Fixed(420.0))
+        )
+        .style(style::container_card)
+        .into()
+    }
+
+    fn view_install_result<'a>(&self, result: &'a Result<String, String>) -> Element<'a, Message> {
+        let (title, message, is_error) = match result {
+            Ok(name) => ("Install Complete".to_string(), format!("Successfully installed: {}", name), false),
+            Err(e) => ("Install Failed".to_string(), e.clone(), true),
+        };
+
+        let title_widget = text(title).size(22).color(if is_error {
+            style::palette::ACCENT_RED
+        } else {
+            style::palette::ACCENT_GREEN
+        });
+
+        let message_widget = text(message)
+            .size(14)
+            .color(style::palette::TEXT_SECONDARY);
+
+        let ok_btn = button(text("OK").size(14).color(style::palette::TEXT_PRIMARY))
+            .on_press(Message::DismissInstallResult)
+            .style(style::button_primary)
+            .padding([8, 30]);
+
+        container(
+            column![title_widget, message_widget, ok_btn]
+                .spacing(15)
+                .align_x(iced::Alignment::Center)
+                .padding(30)
+                .width(Length::Fixed(450.0))
+        )
+        .style(style::container_card)
+        .into()
+    }
+
     fn view_archive_preview<'a>(&self, state: &'a ArchivePreviewState) -> Element<'a, Message> {
         let title = text(format!(
             "Archive Preview: {}",
@@ -5984,26 +6194,18 @@ impl App {
         .size(24)
         .color(style::palette::TEXT_PRIMARY);
 
+        // Only expanded rows are turned into widgets. `state.nodes` is pre-sorted
+        // and `state.visible` is precomputed on expand/collapse — building the
+        // full list here would stall the UI on large archives.
         let mut entries_col = Column::new().spacing(2).width(Length::Fill);
-
-        // Sorting entries to group by directory structure
-        let mut sorted_entries: Vec<&'a ArchiveEntry> = state.entries.iter().collect();
-        sorted_entries.sort_by(|a, b| a.path.cmp(&b.path));
-
-        for entry in sorted_entries {
-            let depth = entry
-                .path
-                .split('/')
-                .count()
-                .saturating_sub(if entry.is_dir { 2 } else { 1 });
-            let included = state.selection.get(&entry.path).cloned().unwrap_or(false);
-            entries_col = entries_col.push(self.view_archive_entry(entry, included, depth));
+        for &i in &state.visible {
+            entries_col = entries_col.push(self.view_archive_node(state, &state.nodes[i]));
         }
 
         let footer = row![
             horizontal_space(),
             button(text("Cancel").size(14).color(style::palette::TEXT_PRIMARY))
-                .on_press(Message::InstallComplete(Err("Cancelled".to_string())))
+                .on_press_maybe((!state.is_extracting).then_some(Message::CancelArchivePreview))
                 .style(style::button_danger)
                 .padding([8, 20]),
             button(
@@ -6015,7 +6217,7 @@ impl App {
                 .size(14)
                 .color(style::palette::TEXT_PRIMARY)
             )
-            .on_press(Message::ConfirmArchiveInstall)
+            .on_press_maybe((!state.is_extracting).then_some(Message::ConfirmArchiveInstall))
             .style(style::button_primary)
             .padding([8, 20]),
         ]
@@ -6062,36 +6264,52 @@ impl App {
         .into()
     }
 
-    fn view_archive_entry<'a>(
+    fn view_archive_node<'a>(
         &self,
-        entry: &'a ArchiveEntry,
-        included: bool,
-        depth: usize,
+        state: &'a ArchivePreviewState,
+        node: &'a ArchiveNode,
     ) -> Element<'a, Message> {
-        let color = if entry.recommended {
-            style::palette::TEXT_PRIMARY
-        } else if entry.path.contains("__MACOSX") || entry.path.contains(".DS_Store") {
+        let entry = node.entry_index.map(|i| &state.entries[i]);
+        let recommended = entry.map(|e| e.recommended).unwrap_or(false);
+        let size = entry.map(|e| e.size).unwrap_or(0);
+        let included = state.selection.get(&node.path).copied().unwrap_or(false);
+
+        let color = if node.path.contains("__MACOSX") || node.path.contains(".DS_Store") {
             style::palette::TEXT_SECONDARY
         } else {
             style::palette::TEXT_PRIMARY
         };
 
-        let name = entry.path.split('/').next_back().unwrap_or(&entry.path);
+        let expander: Element<'a, Message> = if node.is_dir {
+            let expanded = state.expanded_dirs.contains(&node.path);
+            button(
+                text(if expanded { "▼" } else { "▶" })
+                    .size(10)
+                    .color(style::palette::TEXT_SECONDARY),
+            )
+            .on_press(Message::ToggleArchiveDirExpanded(node.path.clone()))
+            .style(style::button_secondary)
+            .padding([0, 4])
+            .into()
+        } else {
+            horizontal_space().width(Length::Fixed(18.0)).into()
+        };
 
         row![
-            horizontal_space().width(Length::Fixed(depth as f32 * 20.0)),
+            horizontal_space().width(Length::Fixed(node.depth as f32 * 16.0)),
+            expander,
             checkbox("", included)
-                .on_toggle(move |_| Message::ToggleArchiveEntry(entry.path.clone()))
+                .on_toggle(move |_| Message::ToggleArchiveEntry(node.path.clone()))
                 .size(14),
-            text(if entry.is_dir {
-                format!("📁 {}", name)
+            text(if node.is_dir {
+                format!("📁 {}", node.name)
             } else {
-                format!("📄 {}", name)
+                format!("📄 {}", node.name)
             })
             .size(13)
             .color(color),
             horizontal_space(),
-            if entry.recommended {
+            if recommended {
                 Element::from(
                     container(text("recommended").size(9).color(style::palette::ACCENT_GREEN))
                         .padding([1, 4])
@@ -6100,9 +6318,15 @@ impl App {
             } else {
                 horizontal_space().into()
             },
-            text(format!("{:.2} MB", entry.size as f32 / 1024.0 / 1024.0))
-                .size(10)
-                .color(style::palette::TEXT_SECONDARY),
+            if node.is_dir {
+                Element::from(horizontal_space().width(Length::Fixed(1.0)))
+            } else {
+                Element::from(
+                    text(format!("{:.2} MB", size as f32 / 1024.0 / 1024.0))
+                        .size(10)
+                        .color(style::palette::TEXT_SECONDARY),
+                )
+            },
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center)
@@ -11839,8 +12063,18 @@ fn extract_7z_task(
     // Signal start of extraction
     on_progress(5.0);
 
+    // Solid 7z decodes sequentially, so every entry is walked whether or not it
+    // is selected — count them all so the bar tracks real work, not just writes.
+    let total_entries = filenames_list.len().max(1);
+    let mut processed = 0usize;
+
     reader
         .for_each_entries(|entry, reader| {
+            processed += 1;
+            if processed % 64 == 0 {
+                on_progress(5.0 + (processed as f32 / total_entries as f32) * 85.0);
+            }
+
             let mut name = entry.name().to_string();
             // Selective extraction: skip if not in selected_files (if provided).
             // 7z solid blocks decode sequentially, so a skipped entry's bytes must
