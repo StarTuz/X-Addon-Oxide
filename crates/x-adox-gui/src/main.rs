@@ -11842,9 +11842,13 @@ fn extract_7z_task(
     reader
         .for_each_entries(|entry, reader| {
             let mut name = entry.name().to_string();
-            // Selective extraction: skip if not in selected_files (if provided)
+            // Selective extraction: skip if not in selected_files (if provided).
+            // 7z solid blocks decode sequentially, so a skipped entry's bytes must
+            // still be drained — otherwise the decoder desyncs and every later
+            // entry in the same block fails its CRC check.
             if let Some(ref selected) = selected_files {
                 if !selected.contains(&name) {
+                    std::io::copy(reader, &mut std::io::sink()).map_err(sevenz_rust2::Error::io)?;
                     return Ok(true);
                 }
             }
