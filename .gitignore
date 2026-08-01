@@ -7,3 +7,8 @@ XAddonManager-*.zip
 *.AppImage
 AppDir/
 *.log
+
+# Local AI/editor tooling
+.claude/
+.codex
+.kilo/
