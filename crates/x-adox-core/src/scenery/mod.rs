@@ -628,6 +628,44 @@ impl SceneryManager {
         }
     }
 
+    /// Registers extracted scenery packages which are not yet in
+    /// `scenery_packs.ini`. This is used by the archive installer so a newly
+    /// installed multi-package scenery does not require an X-Plane launch just
+    /// to become visible to the manager.
+    pub fn register_active_packs<I>(&mut self, paths: I) -> usize
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        let mut added = 0;
+
+        for path in paths {
+            if !path.is_dir() || self.packs.iter().any(|pack| pack.path == path) {
+                continue;
+            }
+
+            let name = match path.file_name() {
+                Some(name) => name.to_string_lossy().to_string(),
+                None => continue,
+            };
+
+            self.packs.push(SceneryPack {
+                name,
+                path,
+                raw_path: None,
+                status: SceneryPackType::Active,
+                category: SceneryCategory::Unknown,
+                airports: Vec::new(),
+                tiles: Vec::new(),
+                tags: Vec::new(),
+                descriptor: SceneryDescriptor::default(),
+                region: None,
+            });
+            added += 1;
+        }
+
+        added
+    }
+
     pub fn add_tag(&mut self, pack_name: &str, tag: &str) -> anyhow::Result<()> {
         if let Some(pack) = self.packs.iter_mut().find(|p| p.name == pack_name) {
             if !pack.tags.contains(&tag.to_string()) {

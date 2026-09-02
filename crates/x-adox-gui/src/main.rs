@@ -4103,8 +4103,18 @@ impl App {
                         // Default heuristics:
                         // If it has a single root, we might want to flatten it if that root is redundant.
                         // If it's flat, we usually want to wrap it in a folder.
-                        let flatten = has_single_root && (archive_type == ArchiveType::LuaScripts || archive_type == ArchiveType::PythonScripts);
-                        let use_subfolder = !has_single_root;
+                        // A normal scenery archive often has one package root and
+                        // must retain it. SimHeaven-style bundles are different:
+                        // their one root is merely a container for many independent
+                        // scenery packages. Flatten those containers by default.
+                        let scenery_package_names = scenery_container_package_names(&filenames);
+                        let is_scenery_bundle = self.active_tab == Tab::Scenery
+                            && scenery_package_names.len() >= 2;
+                        let flatten = (is_scenery_bundle && has_single_root)
+                            || (has_single_root
+                                && (archive_type == ArchiveType::LuaScripts
+                                    || archive_type == ArchiveType::PythonScripts));
+                        let use_subfolder = !is_scenery_bundle && !has_single_root;
 
                         let nodes = build_archive_nodes(&entries);
                         let entry_count = entries.len();
@@ -12026,6 +12036,13 @@ fn extract_zip_task(
         let xpm = XPlaneManager::new(&root).map_err(|e| e.to_string())?;
         let mut sm = SceneryManager::new(xpm.get_scenery_packs_path());
         sm.load().map_err(|e| e.to_string())?;
+
+        if matches!(tab, Tab::Scenery) {
+            let package_paths = scenery_container_package_names(&filenames_list)
+                .into_iter()
+                .map(|name| dest_dir.join(name));
+            sm.register_active_packs(package_paths);
+        }
         
         // Auto-sort every time a new pack is installed
         sm.sort(Some(&model), &context);
@@ -12136,6 +12153,13 @@ fn extract_7z_task(
         let mut sm = SceneryManager::new(xpm.get_scenery_packs_path());
         sm.load().map_err(|e| e.to_string())?;
 
+        if matches!(tab, Tab::Scenery) {
+            let package_paths = scenery_container_package_names(&filenames_list)
+                .into_iter()
+                .map(|name| dest_dir.join(name));
+            sm.register_active_packs(package_paths);
+        }
+
         // Auto-sort every time a new pack is installed
         sm.sort(Some(&model), &context);
         sm.save(Some(&model)).map_err(|e| e.to_string())?;
@@ -12226,6 +12250,13 @@ fn extract_rar_task(
         let xpm = XPlaneManager::new(&root).map_err(|e| e.to_string())?;
         let mut sm = SceneryManager::new(xpm.get_scenery_packs_path());
         sm.load().map_err(|e| e.to_string())?;
+
+        if matches!(tab, Tab::Scenery) {
+            let package_paths = scenery_container_package_names(&filenames_list)
+                .into_iter()
+                .map(|name| dest_dir.join(name));
+            sm.register_active_packs(package_paths);
+        }
         
         // Auto-sort every time a new pack is installed
         sm.sort(Some(&model), &context);
@@ -12239,6 +12270,54 @@ struct InstallationPaths {
     dest_dir: PathBuf,
     top_folder: String,
     has_single_root: bool,
+}
+
+/// Returns the scenery-package folder names contained in an archive. Supports
+/// both a single bundle root and archives (such as SimHeaven Pro) that expose
+/// multiple package roots directly.
+fn scenery_container_package_names(filenames: &[String]) -> Vec<String> {
+    use std::collections::{BTreeSet, HashSet};
+
+    let roots: HashSet<&str> = filenames
+        .iter()
+        .filter_map(|name| name.split('/').next())
+        .filter(|component| !component.is_empty())
+        .collect();
+    let mut packages = BTreeSet::new();
+    if roots.len() == 1 {
+        let root = roots.into_iter().next().unwrap_or_default();
+        for name in filenames {
+            let components: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
+            if components.len() < 3 || components[0] != root {
+                continue;
+            }
+
+            let is_package_marker = components[2] == "library.txt"
+                || components[2] == "package.lst.xml"
+                || (components.len() >= 4
+                    && components[2].eq_ignore_ascii_case("Earth nav data"));
+            if is_package_marker {
+                packages.insert(components[1].to_string());
+            }
+        }
+    } else {
+        for name in filenames {
+            let components: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
+            if components.len() < 2 {
+                continue;
+            }
+
+            let is_package_marker = components[1] == "library.txt"
+                || components[1] == "package.lst.xml"
+                || (components.len() >= 3
+                    && components[1].eq_ignore_ascii_case("Earth nav data"));
+            if is_package_marker {
+                packages.insert(components[0].to_string());
+            }
+        }
+    }
+
+    packages.into_iter().collect()
 }
 
 fn get_installation_paths(
@@ -12303,7 +12382,14 @@ fn get_installation_paths(
     };
     log::info!("[Installer] Calculated destination: {:?} (Subfolder: {}, Flatten: {})", base_dest, use_subfolder, flatten);
 
-    let dest_dir = if use_subfolder {
+    let is_multi_package_scenery = tab == Tab::Scenery
+        && scenery_container_package_names(filenames).len() >= 2;
+
+    let dest_dir = if is_multi_package_scenery {
+        // The archive already contains standalone top-level packages. Wrapping
+        // them would hide them from X-Plane and scenery discovery.
+        base_dest.clone()
+    } else if use_subfolder {
         let subfolder = base_dest.join(&top_folder);
         std::fs::create_dir_all(&subfolder)
             .map_err(|e| format!("Failed to create subfolder '{}': {}", top_folder, e))?;
@@ -12901,6 +12987,66 @@ async fn export_aircraft_task(
     writer.flush().map_err(|e| e.to_string())?;
 
     Ok(path)
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::scenery_container_package_names;
+
+    #[test]
+    fn detects_simheaven_pro_container_packages() {
+        let entries = vec![
+            "simHeaven_X-WORLD-Pro_Europe/simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh/Earth nav data/+40+000/+48+002.dsf",
+            "simHeaven_X-WORLD-Pro_Europe/simHeaven_X-WORLD-Pro_Europe-04-regions/library.txt",
+            "simHeaven_X-WORLD-Pro_Europe/simHeaven_X-WORLD-Pro_Europe-09-scenery/Earth nav data/+40+000/+48+002.dsf",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            scenery_container_package_names(&entries),
+            vec![
+                "simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh",
+                "simHeaven_X-WORLD-Pro_Europe-04-regions",
+                "simHeaven_X-WORLD-Pro_Europe-09-scenery",
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_simheaven_pro_direct_package_roots() {
+        let entries = vec![
+            "simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh/Earth nav data/+40+000/+48+002.dsf",
+            "simHeaven_X-WORLD-Pro_Europe-04-regions/library.txt",
+            "simHeaven_X-WORLD-Pro_Europe-09-scenery/Earth nav data/+40+000/+48+002.dsf",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            scenery_container_package_names(&entries),
+            vec![
+                "simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh",
+                "simHeaven_X-WORLD-Pro_Europe-04-regions",
+                "simHeaven_X-WORLD-Pro_Europe-09-scenery",
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_flatten_an_ordinary_single_scenery_package() {
+        let entries = vec![
+            "Example Airport/Earth nav data/+40+000/+48+002.dsf",
+            "Example Airport/objects/terminal.obj",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        assert!(scenery_container_package_names(&entries).is_empty());
+    }
 }
 
 async fn export_plugins_task(

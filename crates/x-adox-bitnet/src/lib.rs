@@ -924,6 +924,11 @@ impl BitNetModel {
         }
 
         let name_lower = name.to_lowercase();
+        // X-World layer names can contain four-character tool tokens such as
+        // `O4XP`. They are not airport ICAO codes and must never promote a
+        // SimHeaven layer above Global Airports.
+        let is_simheaven_package = name_lower.contains("simheaven")
+            || name_lower.contains("x-world");
 
         // Exclude service/utility packs from airport detection
         let is_service_pack = name_lower.contains("vehicle")
@@ -1102,7 +1107,7 @@ impl BitNetModel {
         // "helicopter"/etc.), promotion also overrides Ortho/Mesh tiers (score >= 50)
         // since strong name evidence trumps incidental tool-name keyword matches
         // (e.g. "MontanaHelicopterDestinations_Ortho4XP130" matching "ortho").
-        if is_airport && !name_lower.contains("overlay") {
+        if is_airport && !is_simheaven_package && !name_lower.contains("overlay") {
             if let Some(s) = score {
                 let is_global_airports = matched_rule_name.as_deref() == Some("Global Airports");
                 if s > 14 && (s < 50 || has_airport_keyword) && !is_global_airports {
@@ -1119,9 +1124,10 @@ impl BitNetModel {
                 matched_rule_category.unwrap_or(SceneryCategory::Unknown),
                 matched_rule_name.unwrap_or_else(|| "Unknown".to_string()),
             )
-        } else if is_airport && !name_lower.contains("overlay") {
+        } else if is_airport && !is_simheaven_package && !name_lower.contains("overlay") {
             (10, SceneryCategory::CustomAirport, "Airports".to_string())
         } else if context.has_airports
+            && !is_simheaven_package
             && !name_lower.contains("overlay")
             && !name_lower.contains("library")
             && !name_lower.contains("landmark")
@@ -2580,5 +2586,23 @@ mod tests {
 
         assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(birds.score, 19);
+    }
+
+    #[test]
+    fn test_simheaven_pro_bridges_are_not_promoted_as_airports() {
+        let model = BitNetModel::default();
+        for name in [
+            "simHeaven_X-WORLD-Pro_Europe-01-bridges_O4XP-Mesh",
+            "simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh",
+        ] {
+            let (score, category, rule) = model.predict_with_rule_name(
+                name,
+                Path::new("test"),
+                &PredictContext::default(),
+            );
+            assert_eq!(score, 20, "{name} should remain in the SimHeaven tier");
+            assert_eq!(category, SceneryCategory::RegionalOverlay, "{name}");
+            assert_eq!(rule, "SimHeaven / X-World", "{name}");
+        }
     }
 }

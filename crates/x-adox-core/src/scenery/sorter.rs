@@ -149,7 +149,19 @@ fn extract_simheaven_info(name: &str) -> Option<(String, f32)> {
     }
     .to_string();
 
-    let layer = if lower.contains("-1-") || lower.contains("1-vfr") {
+    // X-WORLD Pro uses zero-padded, thirteen-layer names such as
+    // `...Europe-01-bridges` through `...Europe-13-net3-roads`. Parse that
+    // scheme before retaining compatibility with the older 1--8 scheme.
+    let pro_layer = lower.split('-').find_map(|part| {
+        part.parse::<u8>()
+            .ok()
+            .filter(|layer| (1..=13).contains(layer))
+            .map(f32::from)
+    });
+
+    let layer = if let Some(layer) = pro_layer {
+        layer
+    } else if lower.contains("-1-") || lower.contains("1-vfr") {
         1.0
     } else if lower.contains("-2-") || lower.contains("2-region") {
         2.0
@@ -679,5 +691,22 @@ mod tests {
                 name, score
             );
         }
+    }
+
+    #[test]
+    fn test_simheaven_pro_layers_sort_numerically() {
+        let mut packs = vec![
+            make_pack("simHeaven_X-WORLD-Pro_Europe-13-net3-roads"),
+            make_pack("simHeaven_X-WORLD-Pro_Europe-02-fountains"),
+            make_pack("simHeaven_X-WORLD-Pro_Europe-09-scenery"),
+            make_pack("simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh"),
+        ];
+
+        sort_packs(&mut packs, None, &x_adox_bitnet::PredictContext::default());
+
+        assert_eq!(packs[0].name, "simHeaven_X-WORLD-Pro_Europe-01-bridges_XP12-Mesh");
+        assert_eq!(packs[1].name, "simHeaven_X-WORLD-Pro_Europe-02-fountains");
+        assert_eq!(packs[2].name, "simHeaven_X-WORLD-Pro_Europe-09-scenery");
+        assert_eq!(packs[3].name, "simHeaven_X-WORLD-Pro_Europe-13-net3-roads");
     }
 }
