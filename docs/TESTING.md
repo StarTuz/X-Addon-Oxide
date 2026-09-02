@@ -11,17 +11,17 @@ Update this file whenever tests are added, removed, or restructured.
 
 | Crate | Unit tests | Integration/regression tests | Total |
 |---|---|---|---|
-| `x-adox-bitnet` | 95 | 8 | 103 |
-| `x-adox-core` | 42 | 166 | 208 |
-| `x-adox-gui` | 0 | 0 | 0 (visual only) |
+| `x-adox-bitnet` | 103 | 8 | 111 |
+| `x-adox-core` | 52 | 171 | 223 |
+| `x-adox-gui` | 3 | 0 | 3 (otherwise visual only) |
 | `x-adox-cli` | 0 | 0 | 0 |
-| **Total** | **137** | **174** | **311** |
+| **Total** | **158** | **179** | **337** |
 
 ---
 
 ## x-adox-bitnet
 
-### `src/lib.rs` — 37 unit tests
+### `src/lib.rs` — 38 unit tests
 
 **Feature: Aircraft classification (BitNet heuristics engine)**
 
@@ -29,6 +29,7 @@ Update this file whenever tests are added, removed, or restructured.
 |---|---|
 | `test_predict_panc` | SimHeaven packs not misclassified as aircraft |
 | `test_predict_simheaven_consistency` | Scenery pack names not producing aircraft tags |
+| `test_simheaven_pro_bridges_are_not_promoted_as_airports` | Four-letter tokens in X-World layer names (e.g. `O4XP`) are not read as ICAO codes and promoted above Global Airports |
 | `test_predict_tags_airliner` | Wide-body airliner tag assignment |
 | `test_predict_tags_bizjet` | Business jet tag assignment |
 | `test_predict_tags_ga_piston` | GA piston tag assignment |
@@ -426,11 +427,30 @@ Covers: missing INI file, corrupt INI, empty pack list.
 
 Covers: INI parse, pack reconciliation, disabled pack detection, sort stability.
 
-### `src/scenery/sorter.rs` — 8 unit tests
+### `src/scenery/sorter.rs` — 14 unit tests
 
 **Feature: Smart sort algorithm**
 
-Covers: stable sort, pin respect, category ordering, equal-score preservation.
+Covers: stable sort, pin respect, category ordering, equal-score preservation,
+numbered overlay families, Orbx ortho placement, airport promotion.
+
+**Feature: SimHeaven layer ordering**
+
+| Test | Guards |
+|---|---|
+| `test_simheaven_layer_priority` | Legacy X-World 1–8 layers order correctly |
+| `test_simheaven_pro_layers_sort_numerically` | X-WORLD Pro's zero-padded `-01-`…`-13-` scheme sorts numerically, not lexically |
+
+### `src/archive.rs` — 4 unit tests
+
+**Feature: Archive tree construction (`build_archive_nodes`)**
+
+| Test | Guards |
+|---|---|
+| `synthesises_missing_parent_directories` | 7z archives that omit directory records still yield a browsable tree |
+| `parents_always_precede_children_and_depth_is_correct` | Render order is valid for an indented tree; `depth` matches path |
+| `trailing_slash_directory_records_are_not_duplicated` | Zip-style `dir/` entries don't produce a duplicate node |
+| `a_path_used_as_a_parent_is_marked_directory` | An entry flagged as a file is treated as a directory if anything lives under it |
 
 ### `src/lib.rs` — 6 unit tests
 
@@ -455,6 +475,24 @@ Covers: standard entry parse, malformed entry handling.
 **Feature: METAR determination logic**
 
 Covers: Rain/Storm/Snow/Fog/Gusty/Calm/Clear determination from MetarRecord.
+
+---
+
+## x-adox-gui
+
+GUI behaviour is otherwise validated visually — the app runs as a native Wayland
+window and cannot be driven headlessly, so logic worth testing should be pushed
+down into `x-adox-core` rather than tested through the UI.
+
+### `src/main.rs` — 3 unit tests (`installer_tests`)
+
+**Feature: Container package detection (`scenery_container_package_names`)**
+
+| Test | Guards |
+|---|---|
+| `detects_simheaven_pro_container_packages` | A single-root archive holding many packages is recognised, so it is flattened rather than wrapped |
+| `detects_simheaven_pro_direct_package_roots` | Multi-root archives whose top level is already the packages are handled |
+| `does_not_flatten_an_ordinary_single_scenery_package` | A normal one-package archive is still wrapped, not flattened into `Custom Scenery/` |
 
 ---
 

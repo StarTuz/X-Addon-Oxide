@@ -61,7 +61,8 @@ crates/
 - `migration.rs` - Unified migration engine for legacy `heuristics.json` and pin data (v2.4.0+; extended in 2.4.4)
 - `profiles.rs` - Profile management for switching hangar configurations (root-specific isolation)
 - `cache.rs` - Disk-backed caching for scenery bounds and metadata (mtime-based invalidation, versioned schema)
-- `archive.rs` - `UnifiedArchiveReader` for listing `.zip`, `.7z`, and `.rar` contents (metadata-only for preview)
+- `archive.rs` - `UnifiedArchiveReader` for listing `.zip`, `.7z`, and `.rar` contents (metadata-only for preview). Also `build_archive_nodes()`, which turns a flat entry list into sorted tree rows, synthesising parent directories for archives (commonly `.7z`) that omit directory records. The GUI preview renders from these nodes — see the archive preview notes under x-adox-gui for why.
+  - **Solid `.7z` extraction**: entries in a solid block share one sequentially-decoded stream. A `for_each_entries` callback **must consume its reader on every branch**, including when skipping an unselected entry (`std::io::copy(reader, &mut std::io::sink())`). Returning early without reading desyncs the decoder and every later entry in the block fails CRC with `ChecksumVerificationFailed`. This bites even when the user deselects nothing, because `is_recommended_path` auto-deselects junk (`Thumbs.db`, `.DS_Store`, nested archives).
 - `logbook.rs` - X-Plane Pilot.txt parsing (character-perfect for X-Plane 12)
 - `apt_dat.rs` - Parser for X-Plane `apt.dat` airport data files (runways, coordinates, ICAO codes, datum row 1302)
 - `groups.rs` - User-defined tag/group management for scenery packs (persisted per-config)
@@ -109,6 +110,11 @@ Rules-based heuristics engine (not ML despite the name) that:
 
 > When modifying these rules, always run: `cargo test -p x-adox-bitnet --test ordering_guardrails`
 
+**SimHeaven / X-World specifics** (both guard the Global Airports anchor above):
+
+- **Four-letter tokens in layer names are not ICAO codes.** `simHeaven_X-WORLD-Pro_Europe-01-bridges_O4XP-Mesh` contains `O4XP`, which the airport heuristic would otherwise read as an ICAO code and promote above Global Airports. `predict_with_rule_name` suppresses airport promotion for any name containing `simheaven` or `x-world`.
+- **Layer numbering**: X-WORLD Pro uses a zero-padded 1–13 scheme (`-01-bridges` … `-13-net3-roads`); the older free X-World used 1–8. `extract_simheaven_info` in `sorter.rs` parses the Pro scheme first and falls back to the legacy one, so layers sort numerically rather than lexically.
+
 **`geo/` module** — `RegionIndex` backed by bundled `regions.json`. Provides `Region` (with one or more `BoundingBox` spans) and fuzzy `search(query)` for resolving natural-language region names (e.g., "British Isles", "Alaska") to bounding boxes used by flight gen for filtering airports. `location_aliases.json` maps NLP terms to `LocationConstraint` — includes 44+ geographic feature aliases (mountains, fjords, desert, highlands, etc.) covering all seeded regions. **Invariant**: every airport in `seed_airports.json` must lie within its region's bounding box — enforced by `test_all_regions_flight_generation`.
 
 ### x-adox-gui
@@ -154,7 +160,11 @@ Iced framework (v0.13) with Elm-like message-driven architecture. `App` struct h
 - **Archive Preview & Installation**:
   - `ArchivePreviewState` in `App`: Manages selected entries, progress, and robust options (`flatten`, `use_subfolder`).
   - `get_installation_paths()`: Centrally calculates destinations and handles script redirection for all archive types.
-  - Messages: `Message::ConfirmArchiveInstall`, `Message::ToggleFlatten`, `Message::ToggleUseSubfolder`.
+  - Messages: `Message::ConfirmArchiveInstall`, `Message::ToggleFlatten`, `Message::ToggleUseSubfolder`, `Message::ToggleArchiveDirExpanded`, `Message::DismissInstallResult`.
+  - **Install flow**: reading-archive screen → preview → extraction progress → success/failure result modal (`install_result_modal`). Extraction progress arrives via `Message::InstallProgress` and must be written to **both** `install_progress` (status bar) and `ArchivePreviewState::progress` (modal bar).
+  - **NEVER build a widget per archive entry.** `view()` runs every frame, and real scenery archives reach 70k+ entries (X-WORLD Pro Europe: 72,352). The preview is a collapsible tree: `nodes` is sorted once at load, `visible` is recomputed only on expand/collapse, and only visible rows become widgets — 14 rows instead of 72,352. Never sort or allocate per-entry inside `view()`, and before adding a `time::every` tick check what `view()` rebuilds while it is live.
+  - **Container Package Detection**: `scenery_container_package_names()` identifies archives holding several independent scenery packages (X-WORLD Pro ships all 13 layers in one file). Packages are detected by markers two levels down — `library.txt`, `package.lst.xml`, or `Earth nav data`. Two or more found on the Scenery tab means the archive is flattened rather than wrapped, so each package lands directly in `Custom Scenery/`, then `register_active_packs()` registers them.
+  - Long-running archive work (listing and extraction) runs under `tokio::task::spawn_blocking`, never directly inside a `Task::perform` async block.
 - **Companion Apps**: External tools (SimBrief, Navigraph) managed in Plugins tab
 - **Logbook/Utilities**: Flight path visualization on map, bulk cleanup tools
 
@@ -167,6 +177,8 @@ Iced framework (v0.13) with Elm-like message-driven architecture. `App` struct h
 3. **INI Round-Trip Fidelity**: `SceneryPack.raw_path` stores the exact original string from `scenery_packs.ini`. Writes must use `raw_path` when available to preserve the user's original format (absolute paths, custom prefixes, backslash conventions). Never normalize raw_path on write.
 
 4. **No Auto-Add to INI**: Folders discovered on disk but absent from `scenery_packs.ini` remain unmanaged. The app never auto-adds them — the user must run X-Plane once to generate the INI entry. This ensures strict parity with X-Plane's view.
+
+   **One deliberate exception**: `SceneryManager::register_active_packs()` registers packages the app itself just extracted during an archive install. This is not discovery — the installer knows those folders are new because it created them — and it exists so a multi-package archive (see Container Package Detection under x-adox-gui) does not require an X-Plane launch just to become visible. Do not extend this to folders found by `discovery.rs`; that would break parity.
 
 5. **Non-Destructive Philosophy**: Disabled addons are moved to `(Disabled)` folders, never deleted. Original files are always preserved. All operations must be reversible.
 
@@ -275,7 +287,7 @@ Follow conventional commits: `feat:`, `fix:`, `chore:`, `ci:`, `docs:`, `release
 
 ## Testing Notes
 
-> See `docs/TESTING.md` for comprehensive test coverage documentation (~311 tests across crates).
+> See `docs/TESTING.md` for comprehensive test coverage documentation (~337 tests across crates).
 
 - Use `X_ADOX_CONFIG_DIR` env var to override config directory in tests
 - **Test config isolation**: Use `ScopedConfigRoot` from `tests/support.rs` for integration tests that write profiles, scenery state, or backups — avoids writing to real user config
