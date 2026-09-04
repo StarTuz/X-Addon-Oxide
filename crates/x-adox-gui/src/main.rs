@@ -8720,10 +8720,10 @@ impl App {
                                     text(format!("✦ What's New in v{}", current_version))
                                         .size(12)
                                         .color(style::palette::ACCENT_BLUE),
-                                    text("Smart Sort now produces a correct order without requiring Auto-Fix.")
+                                    text("Installing large scenery archives is fixed and much faster to browse.")
                                         .size(11)
                                         .color(style::palette::TEXT_PRIMARY),
-                                    text("Orbx ortho packs and XPME overlays are now placed at the correct priority. Stale overrides from previous Auto-Fix clicks have been cleared.")
+                                    text("Solid .7z archives no longer fail partway through with a checksum error. Multi-package products such as SimHeaven X-WORLD Pro now install each package directly into Custom Scenery, and the archive preview stays responsive on archives with tens of thousands of files.")
                                         .size(11)
                                         .color(style::palette::TEXT_SECONDARY),
                                 ]
@@ -9575,7 +9575,7 @@ impl App {
                         text("X-Addon-Oxide")
                             .size(20)
                             .color(style::palette::TEXT_PRIMARY),
-                        text("Version 2.4.9")
+                        text("Version 2.5.0")
                             .size(13)
                             .color(style::palette::TEXT_SECONDARY),
                         text(t!("about.tagline"))
@@ -12741,7 +12741,7 @@ async fn export_scenery_task(
 
     if is_xml {
         writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>").map_err(|e| e.to_string())?;
-        writeln!(writer, "<SceneryLibrary version=\"2.4.9\">").map_err(|e| e.to_string())?;
+        writeln!(writer, "<SceneryLibrary version=\"2.5.0\">").map_err(|e| e.to_string())?;
 
         let mut regions: std::collections::BTreeMap<String, Vec<&SceneryPack>> = std::collections::BTreeMap::new();
         for pack in packs.iter() {
@@ -12870,7 +12870,7 @@ async fn export_aircraft_task(
 
     if is_xml {
         writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>").map_err(|e| e.to_string())?;
-    writeln!(writer, "<AircraftLibrary version=\"2.4.9\">").map_err(|e| e.to_string())?;
+    writeln!(writer, "<AircraftLibrary version=\"2.5.0\">").map_err(|e| e.to_string())?;
         for addon in aircraft.iter() {
             if let AddonType::Aircraft {
                 variants,
@@ -13077,7 +13077,7 @@ async fn export_plugins_task(
 
     if is_xml {
         writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>").map_err(|e| e.to_string())?;
-        writeln!(writer, "<PluginLibrary version=\"2.4.9\">").map_err(|e| e.to_string())?;
+        writeln!(writer, "<PluginLibrary version=\"2.5.0\">").map_err(|e| e.to_string())?;
 
         for addon in addons.iter() {
             let status = if addon.is_enabled { "Enabled" } else { "Disabled" };
@@ -13190,7 +13190,7 @@ async fn export_csls_task(
 
     if is_xml {
         writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>").map_err(|e| e.to_string())?;
-        writeln!(writer, "<CSLLibrary version=\"2.4.9\">").map_err(|e| e.to_string())?;
+        writeln!(writer, "<CSLLibrary version=\"2.5.0\">").map_err(|e| e.to_string())?;
 
         for addon in addons.iter() {
             let status = if addon.is_enabled { "Enabled" } else { "Disabled" };

@@ -67,6 +67,14 @@ Instead of acting like a bare file browser, X-Addon-Oxide gives you visual struc
 
 ## Release Notes
 
+### v2.5.0
+
+- **Fixed corrupted installs from solid `.7z` archives**: Installing a solid-compressed archive could fail partway through with `ChecksumVerificationFailed`, leaving a partial addon on disk. Skipped entries are now drained so the decoder stays in sync. This affected any archive containing files the installer auto-excludes (`Thumbs.db`, `.DS_Store`, nested archives) — so it could occur even when nothing was manually deselected.
+- **Multi-package scenery archives**: Products that ship many scenery packages in one archive — such as SimHeaven X-WORLD Pro, with 13 layers per region — are now detected and installed so each package lands directly in `Custom Scenery/` instead of being nested one level too deep where X-Plane cannot load it. Newly installed packages appear immediately, without needing to launch X-Plane first.
+- **Responsive archive preview**: The preview is now a collapsible tree. Very large archives (X-WORLD Pro Europe contains 72,352 entries) previously made the window unresponsive; only expanded rows are now drawn.
+- **Clearer install flow**: A reading-archive screen while the archive is indexed, a working progress bar during extraction, and an explicit success or failure result at the end. Cancel now closes the preview correctly, and the buttons disable while an extraction is running.
+- **Smart Sort — X-WORLD Pro**: Pro's 13-layer naming now sorts numerically, and four-letter tokens in layer names (such as `O4XP` in `bridges_O4XP-Mesh`) are no longer mistaken for airport ICAO codes, which could have lifted a SimHeaven layer above Global Airports and hidden terminals.
+
 ### v2.4.9
 
 - **Smart Sort Fix**: Taburet bird overlays now sort above broad regional overlays so SimHeaven, Global Forests, and AEP-style exclusion zones do not hide them.
